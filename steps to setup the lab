@@ -1,0 +1,208 @@
+SOC Mini-Lab
+Setup & Integration Guide — every tool, command, and configuration step used to build this lab
+Overview
+This document records the full sequence of installation and integration steps used to build the SOC mini-lab, in the order they were actually performed. It covers the SIEM stack, the network IDS, log shippers, and both attack tools, along with the exact commands and configuration edits used to wire each one to the next.
+This is a setup/integration reference, distinct from the alert triage walkthrough documents — those cover what was detected and how it was analyzed; this covers how the environment itself was built.
+Host environment: WSL2 Ubuntu ("book16") running on Windows, with Docker Desktop for containerized services.
+
+1. SIEM Stack — Elasticsearch + Kibana (Docker)
+The core of the lab runs as two Docker containers, defined in a docker-compose.yml file.
+1.1 Compose file
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: soc-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks:
+      - soc-net
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: soc-kibana
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+    networks:
+      - soc-net
+    mem_limit: 1g
+
+networks:
+  soc-net:
+    driver: bridge
+
+volumes:
+  es-data:
+1.2 Bring the stack up
+cd C:\Users\<you>\Downloads
+docker compose up -d
+1.3 Verify both containers are healthy
+docker ps -a
+curl -s localhost:9200/_cluster/health?pretty
+A healthy cluster returns "status": "yellow" or "green" for a single-node deployment (yellow is expected — there are no replica shards to promote to green on a one-node cluster).
+1.4 Enable Kibana Alerting (encryption key)
+Kibana’s Alerting/Rules framework requires an encryption key for stored rule parameters. Without it, the Rules page shows "Additional setup required: you must configure an encryption key."
+Generate a key:
+openssl rand -hex 32
+kibana: service’s environment: block in docker-compose.yml:
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=<generated key>
+Recreate the Kibana container to pick up the new environment variable (a plain restart does not pick up new env vars):
+docker compose config    # validate syntax first
+docker compose up -d kibana
+Confirm it landed:
+docker inspect soc-kibana --format "{{json .Config.Env}}"
+2. Network IDS — Suricata
+2.1 Install and enable rulesets
+sudo suricata-update list-sources
+sudo suricata-update enable-source aleksibovellan/nmap
+sudo suricata-update enable-source et/open
+sudo suricata-update
+sudo systemctl restart suricata
+aleksibovellan/nmap, source of signature 3400002 — POSSBL PORT SCAN (NMAP -sS)) alongside the standard Emerging Threats Open baseline.
+2.2 Point Suricata at the correct network interface
+/etc/suricata/suricata.yaml under the af-packet: section:
+grep -A1 "af-packet:" /etc/suricata/suricata.yaml
+af-packet:
+  - interface: eth0
+Integration note: in a WSL2 mirrored-networking environment, this interface is not guaranteed to stay eth0 — a host restart can cause the network adapter to be renamed (observed: eth0 → eth4) while the old interface remains present but dead. Suricata will run without error against a dead interface and silently capture zero packets. Always confirm the live interface before assuming Suricata is working:
+ip addr show          # find which interface holds the current IP
+sudo sed -i 's/interface: eth0/interface: eth4/' /etc/suricata/suricata.yaml
+sudo systemctl restart suricata
+Verify packets are actually being captured:
+sleep 10
+tail -3 /var/log/suricata/eve.json | grep -o '"kernel_packets":[0-9]*'
+A nonzero, growing number confirms live capture.
+3. Log Shipping — Filebeat
+Filebeat ships both Suricata’s eve.json alerts and Linux auth.log into Elasticsearch.
+3.1 Point Filebeat at Elasticsearch
+sudo sed -i 's/172.21.128.1:9200/localhost:9200/g' /etc/filebeat/filebeat.yml
+Integration note: in WSL2 mirrored-networking mode, a gateway IP (e.g. 172.21.128.1) may appear to be a valid Elasticsearch target but prove unstable across network changes. localhost is shared between Windows and WSL2 under mirrored networking and is the stable target to use instead.
+3.2 Enable the Suricata module
+sudo filebeat modules enable suricata
+- module: suricata
+  eve:
+    enabled: true
+    var.paths: ["/var/log/suricata/eve.json"]
+3.3 Enable the system (auth log) module
+sudo filebeat modules enable system
+Enabling the module file does not automatically enable the individual filesets inside it — the auth fileset must be enabled explicitly:
+sudo sed -i '/auth:/,/enabled: false/ s/enabled: false/enabled: true/' /etc/filebeat/modules.d/system.yml
+auth: enabled: true, while syslog: enabled: false remains untouched (syslog was not needed for this lab).
+3.4 Restart and verify ingestion
+sudo systemctl restart filebeat
+curl -s "localhost:9200/_count?q=event.dataset:system.auth" | python3 -m json.tool
+curl -s "localhost:9200/_count?q=event.dataset:suricata.eve" | python3 -m json.tool
+Both should return nonzero, growing counts once the module is correctly enabled.
+4. Winlogbeat vs. Filebeat — What Each One Does
+Both are log-shipping agents from the same Elastic family, and both feed the same Elasticsearch instance in this lab — but they read from fundamentally different operating systems and different kinds of sources. Understanding the split matters because troubleshooting one is not the same as troubleshooting the other.
+	Filebeat	Winlogbeat
+Runs on	Linux (WSL2 Ubuntu, "book16")	Windows (the host machine itself)
+Reads from	Flat log files on disk — e.g. /var/log/suricata/eve.json, /var/log/auth.log	Windows' native Event Log subsystem — the same store Event Viewer reads from
+Data sources in this lab	Suricata network alerts (eve.json), SSH authentication attempts (auth.log)	Sysmon operational events (process creation, network connections, etc.)
+How it accesses data	Tails a text/JSON file, reading new lines as they’re appended	Subscribes to Windows Event Log channels via the Windows API — not a flat file at all
+Configured via	Modules (suricata, system) enabled per-fileset in /etc/filebeat/modules.d/	A YAML config file specifying which Windows Event Log channels to watch (e.g. Microsoft-Windows-Sysmon/Operational)
+Destination	Elasticsearch (filebeat-8.15.0 index)	Elasticsearch (winlogbeat-8.15.0 index)
+
+The practical distinction: if you want to check something Suricata or SSH auth detected, you look at Filebeat and its underlying Linux log files (via tail, cat, or Kibana Discover on the filebeat-8.15.0 index). If you want to check something Sysmon detected on the Windows side, you look at Winlogbeat’s data instead — either via Windows’ own Event Viewer directly (Applications and Services Logs → Microsoft → Windows → Sysmon → Operational), or via Kibana Discover on the winlogbeat-8.15.0 index once Winlogbeat has shipped it there. The two agents never read each other’s sources — Filebeat cannot see Windows Event Log, and Winlogbeat cannot see a Linux auth.log file, because they run in entirely separate operating system environments.
+Why this lab uses both: this project is built to demonstrate detection across a realistic mixed environment — a Linux-based network/host stack (Suricata, SSH) alongside a Windows endpoint layer (Sysmon). Filebeat and Winlogbeat are the correct, standard tool for each half of that environment respectively; there is no single agent that natively reads both a Linux log file and the Windows Event Log.
+5. WSL2 Network Configuration
+WSL2 mirrored networking was enabled to allow external-source scan reachability. This mode has known instability that required explicit configuration to reduce (though not eliminate).
+5.1 .wslconfig (in C:\Users\<you>\.wslconfig)
+[wsl2]
+networkingMode=mirrored
+dnsTunneling=true
+firewall=true
+autoProxy=true
+memory=10GB
+
+[experimental]
+hostAddressLoopback=true
+5.2 Apply changes
+wsl --shutdown
+Wait ~10 seconds, then reopen the WSL terminal.
+Integration note: restarting WSL2 also stops the Docker containers running inside it. After every wsl --shutdown, re-check container state before assuming a data problem:
+docker ps -a
+docker start soc-elasticsearch
+docker start soc-kibana
+6. Attack Tool 1 — nmap (Port Scan Simulation)
+nmap ships with most Linux distributions or installs via:
+sudo apt install nmap -y
+Attack command used:
+sudo nmap -sS -Pn -p 1-1000 scanme.nmap.org
+scanme.nmap.org is Nmap’s own publicly authorized scan target, used specifically so this traffic represents a real, legal SYN scan without targeting any unauthorized system.
+7. Attack Tool 2 — Hydra (SSH Brute Force Simulation)
+7.1 Install Hydra
+sudo apt update && sudo apt install hydra -y
+7.2 Install and enable an SSH server (attack target)
+sudo apt install openssh-server -y
+sudo systemctl enable --now ssh
+7.3 Enable password authentication
+Newer OpenSSH builds may ship with this commented out; enable it explicitly:
+sudo sed -i 's/#PasswordAuthentication yes/PasswordAuthentication yes/' /etc/ssh/sshd_config
+sudo systemctl restart ssh
+7.4 Create a dedicated, low-privilege test account
+A separate account was created specifically for this exercise — never the analyst’s own login — to contain the blast radius of a successful "compromise":
+sudo adduser soclab_test
+7.5 Build the attack wordlist
+cat > /tmp/passwords.txt << 'EOF'
+123456
+password
+admin123
+letmein
+qwerty
+welcome1
+changeme
+<real_password_here>
+EOF
+The real password is placed last, ensuring several genuine wrong-guess attempts occur before compromise — producing a realistic failed-then-succeeded pattern for detection to catch, rather than an immediate single success.
+7.6 Run the attack
+hydra -l soclab_test -P /tmp/passwords.txt ssh://<target IP>
+Integration note: because the host’s IP changes periodically (see IP-instability findings in the project README), always confirm the current IP before each run:
+ip addr show eth4
+8. Correlation Rules (Kibana)
+Both detection scenarios use the same rule type — Index Threshold — configured through Kibana’s Stack Management → Rules and Connectors.
+8.1 Portscan correlation rule
+Index	filebeat-*
+Filter (KQL)	suricata.eve.event_type:"alert"
+Aggregation	count()
+Group by	top 1 → source.address
+Threshold	IS ABOVE 20
+Time window	5 minutes
+Check every	1 minute
+
+8.2 SSH brute-force correlation rule
+Index	filebeat-*
+Filter (KQL)	event.action:"ssh_login" and event.outcome:"failure"
+Aggregation	count()
+Group by	top 1 → source.address
+Threshold	IS ABOVE 5
+Time window	5 minutes
+Check every	1 minute
+
+Integration note: in the field-selection step, use source.address (keyword-typed, aggregatable) rather than source.ip (a specialized ip-typed field) — the rule builder’s "group by" picker does not reliably accept ip-typed fields.
+Integration note: Index Threshold rules evaluate only data arriving after the rule is created — they do not retroactively fire against pre-existing historical documents. To observe a live "Active" trigger, generate fresh attack traffic after the rule is saved and enabled, rather than relying on historical data alone.
+9. Verification Checklist (used throughout)
+A short set of checks, repeated at multiple points across this build, worth carrying into any future SOC lab work:
+•	docker ps -a (from PowerShell, not WSL bash — Docker’s socket lives on the Windows side) — first diagnostic for any Elasticsearch/Kibana reachability issue
+•	ip addr show — confirm which interface currently holds the live IP before assuming a Suricata/Filebeat problem
+•	Confirm field names exist before trusting a "0 results" query — a malformed field name (e.g. event_type instead of suricata.eve.event_type) returns a silent false negative, not an error
+•	Confirm the correct Kibana data view/index is selected before concluding "no results" — several false negatives in this project traced back to querying the wrong index
+•	Use an absolute date range, not "Last 24 hours" quick-select, when querying fixed historical lab data — rolling quick-select windows silently return zero results once real time has moved past the data’s actual dates
